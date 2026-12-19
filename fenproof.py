@@ -592,7 +592,7 @@ def parse_fen(text) -> Position:
                     "%s is to move but the %s king is already in check; the "
                     "previous move would have been illegal"
                     % ("White" if turn == "w" else "Black",
-                       "Black" if waiting_white else "White"))
+                       "White" if waiting_white else "Black"))
     return position
 
 
@@ -601,22 +601,40 @@ def parse_fen(text) -> Position:
 # for the standard positions are the correctness oracle for this file.
 # ----------------------------------------------------------------------
 
-def perft(position: Position, depth: int) -> int:
+class PerftLimitError(ValueError):
+    """The requested perft tree exceeds the node budget."""
+
+
+def perft(position: Position, depth: int, node_limit=None) -> int:
     if isinstance(depth, bool) or not isinstance(depth, int):
         raise ValueError("depth must be an integer, got %r" % (depth,))
     if depth < 0:
         raise ValueError("depth must be non-negative, got %d" % depth)
-    if depth == 0:
-        return 1
-    moves = position.legal_moves()
-    if depth == 1:
-        return len(moves)
-    total = 0
-    for move in moves:
-        undo = position.make(move)
-        total += perft(position, depth - 1)
-        position.unmake(undo)
-    return total
+    budget = [node_limit]
+
+    def walk(depth: int) -> int:
+        if budget[0] is not None:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise PerftLimitError(
+                    "perft tree exceeds the node budget of %d; refusing "
+                    "rather than running for minutes (try a smaller depth)"
+                    % node_limit)
+        if depth == 0:
+            return 1
+        moves = position.legal_moves()
+        if depth == 1:
+            return len(moves)
+        total = 0
+        for move in moves:
+            undo = position.make(move)
+            try:
+                total += walk(depth - 1)
+            finally:
+                position.unmake(undo)
+        return total
+
+    return walk(depth)
 
 
 def divide(position: Position, depth: int) -> list:
@@ -626,8 +644,10 @@ def divide(position: Position, depth: int) -> list:
     rows = []
     for move in position.legal_moves():
         undo = position.make(move)
-        rows.append((move_to_uci(move), perft(position, depth - 1)))
-        position.unmake(undo)
+        try:
+            rows.append((move_to_uci(move), perft(position, depth - 1)))
+        finally:
+            position.unmake(undo)
     return sorted(rows)
 
 
@@ -744,11 +764,13 @@ def parse_san(position: Position, text) -> tuple:
             return move
     # No exact match: find moves the input could be a sloppy form of,
     # so the error can say whether it is ambiguous or just miswritten.
-    def loose_key(san_core: str) -> str:
+    def loose_key(san_core: str):
+        """(piece kind, destination) -- what a sloppy SAN still pins down."""
         if san_core.startswith("O-O"):
-            return san_core
-        return re.sub(r"^([KQRBN])[a-h]?[1-8]?(x?)([a-h][1-8](?:=[QRBN])?)$",
-                      r"\1\2\3", san_core)
+            return ("castle", san_core)
+        destination = re.search(r"([a-h][1-8](?:=[QRBN])?)$", san_core)
+        kind = san_core[0] if san_core[0] in "KQRBN" else "P"
+        return (kind, destination.group(1) if destination else san_core)
     candidates = [san for san in san_by_move.values()
                   if loose_key(san.rstrip("+#")) == loose_key(core)]
     if len(candidates) > 1:
@@ -942,7 +964,7 @@ def main(argv=None) -> int:
                 print("warning: depth 5 can take minutes in pure Python",
                       file=sys.stderr)
             if command == "perft":
-                print(perft(position, depth))
+                print(perft(position, depth, node_limit=6000000))
             else:
                 rows = divide(position, depth)
                 for uci, count in rows:
@@ -950,7 +972,7 @@ def main(argv=None) -> int:
                 print("total: %d" % sum(c for _, c in rows))
             return 0
         raise MoveError("unknown command %r; run with --help" % command)
-    except (FenError, MoveError) as error:
+    except (FenError, MoveError, PerftLimitError) as error:
         print("error: %s" % error, file=sys.stderr)
         return 2
     except BrokenPipeError:
